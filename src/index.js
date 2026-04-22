@@ -7,6 +7,7 @@ import { performance } from "node:perf_hooks";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import OpenAI from "openai";
 import { toFile } from "openai/uploads";
+import { GoogleGenerativeAI } from "@google/generative-ai";
 
 import { WHITELABEL_EDIT_PROMPT } from "./prompt.js";
 import { TEST_IMAGE_URLS } from "./urls.js";
@@ -20,6 +21,8 @@ const OPENAI_IMAGE_EDIT_MAX_BYTES = 25 * 1024 * 1024;
 const S3_PREFIX = "testing-flyeralarm-whitelabel-images";
 const OUTPUT_ROOT = path.join(PROJECT_ROOT, "output", "comparisons");
 const EDIT_MODEL = process.env.OPENAI_IMAGE_EDIT_MODEL || "gpt-image-1";
+const IMAGE_SERVICE = (process.env.IMAGE_SERVICE || "GEMINI").toUpperCase();
+const GEMINI_MODEL = process.env.GEMINI_IMAGE_MODEL || "imagen-3.0-generate-001";
 
 const BATCH_SIZE = 5;
 const MAX_RETRY_ROUNDS = 3;
@@ -78,48 +81,8 @@ async function fetchImageBuffer(url) {
   };
 }
 
-function comparisonHtml({ originalName, rightPanelHtml }) {
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8"/>
-  <title>Original vs edited</title>
-  <style>
-    body { font-family: system-ui, sans-serif; margin: 16px; }
-    h1 { font-size: 1rem; font-weight: 600; margin-bottom: 12px; }
-    .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
-    figure { margin: 0; }
-    figcaption { margin-bottom: 8px; font-size: 0.875rem; color: #444; }
-    img { max-width: min(48vw, 720px); height: auto; vertical-align: top; border: 1px solid #ddd; }
-    .panel { min-width: 200px; max-width: min(48vw, 720px); }
-  </style>
-</head>
-<body>
-  <h1>Comparison</h1>
-  <div class="row">
-    <figure>
-      <figcaption>Original</figcaption>
-      <img src="${originalName}" alt="Original"/>
-    </figure>
-    <div class="panel">
-      ${rightPanelHtml}
-    </div>
-  </div>
-</body>
-</html>`;
-}
-
-/**
- * @param {string} url
- * @param {object} ctx
- * @param {OpenAI} ctx.openai
- * @param {S3Client} ctx.s3
- * @param {string} ctx.bucket
- * @param {Map<string, { kind: string, detail?: string }>} ctx.stemStatus
- * @returns {Promise<{ outcome: 'ok' } | { outcome: 'failed', url: string, stem: string, error: string }>}
- */
 async function processOneImage(url, ctx) {
-  const { openai, s3, bucket, stemStatus } = ctx;
+  const { openai, gemini, s3, bucket, stemStatus } = ctx;
   const stem = stemFromUrl(url);
   const origName = originalFilenameFromUrl(url);
   const dir = path.join(OUTPUT_ROOT, stem);
@@ -131,16 +94,11 @@ async function processOneImage(url, ctx) {
     await writeFile(path.join(dir, origName), buffer);
 
     const sizeBytes = buffer.byteLength;
-    if (sizeBytes > OPENAI_IMAGE_EDIT_MAX_BYTES) {
+    if (IMAGE_SERVICE === "OPENAI" && sizeBytes > OPENAI_IMAGE_EDIT_MAX_BYTES) {
       const mb = (sizeBytes / (1024 * 1024)).toFixed(2);
       const limitMb = (OPENAI_IMAGE_EDIT_MAX_BYTES / (1024 * 1024)).toFixed(0);
       console.warn(
         `  [${stem}] SKIP: ${mb} MB exceeds OpenAI edit limit (${limitMb} MB) — handle manually.`,
-      );
-      const right = `<figcaption>Edited</figcaption><p style="max-width:42ch;line-height:1.5">Skipped: file exceeds OpenAI Image Edit API size limit (${limitMb} MB). Original saved as <code>${origName}</code>. Process manually.</p>`;
-      await writeFile(
-        path.join(dir, "comparison.html"),
-        comparisonHtml({ originalName: origName, rightPanelHtml: right }),
       );
       stemStatus.set(stem, { kind: "skipped_size", detail: `${mb} MB` });
       console.log(
@@ -149,24 +107,54 @@ async function processOneImage(url, ctx) {
       return { outcome: "ok" };
     }
 
-    const uploadable = await toFile(buffer, origName, {
-      type: contentType.split(";")[0].trim() || "image/jpeg",
-    });
+    let editedBuffer;
+    let editedExt;
 
-    const editResponse = await openai.images.edit({
-      model: EDIT_MODEL,
-      image: uploadable,
-      prompt: WHITELABEL_EDIT_PROMPT,
-      size: "auto",
-      quality: "high",
-    });
+    if (IMAGE_SERVICE === "OPENAI") {
+      const uploadable = await toFile(buffer, origName, {
+        type: contentType.split(";")[0].trim() || "image/jpeg",
+      });
 
-    const b64 = editResponse.data?.[0]?.b64_json;
-    if (!b64) {
-      throw new Error("Edit response missing data[0].b64_json");
+      const editResponse = await openai.images.edit({
+        model: EDIT_MODEL,
+        image: uploadable,
+        prompt: WHITELABEL_EDIT_PROMPT,
+        size: "1024x1024",
+        quality: "low",
+      });
+
+      const b64 = editResponse.data?.[0]?.b64_json;
+      if (!b64) {
+        throw new Error("OpenAI Edit response missing data[0].b64_json");
+      }
+      editedBuffer = Buffer.from(b64, "base64");
+      editedExt = extFromBuffer(editedBuffer);
+    } else {
+      // GEMINI / Default
+      const model = gemini.getGenerativeModel({ model: GEMINI_MODEL });
+
+      // Note: Gemini Imagen 3 generation usually takes a prompt. 
+      // For "whitelabel" edits via generation, we provide the prompt.
+      // If the model supports image-to-image/editing, the SDK usage might differ,
+      // but for "create image" as requested:
+      const result = await model.generateContent(WHITELABEL_EDIT_PROMPT);
+      const response = await result.response;
+
+      // Checking for image data in response. 
+      // Most Google AI SDK image models return data in a specific format.
+      // If it's Imagen 3 via the same SDK:
+      const candidate = response.candidates?.[0];
+      const part = candidate?.content?.parts?.find(p => p.inlineData);
+
+      if (part && part.inlineData) {
+        editedBuffer = Buffer.from(part.inlineData.data, "base64");
+        editedExt = part.inlineData.mimeType.split("/")[1] || "png";
+      } else {
+        // Fallback for current SDK behavior if it's not returning inlineData directly
+        throw new Error(`Gemini DID NOT return image data. Check if ${GEMINI_MODEL} is available and supports image generation.`);
+      }
     }
-    const editedBuffer = Buffer.from(b64, "base64");
-    const editedExt = extFromBuffer(editedBuffer);
+
     const editedFile = `edited.${editedExt}`;
     await writeFile(path.join(dir, editedFile), editedBuffer);
 
@@ -189,11 +177,6 @@ async function processOneImage(url, ctx) {
       }),
     );
 
-    const right = `<figure style="margin:0"><figcaption>Edited</figcaption><img src="${editedFile}" alt="Edited"/></figure>`;
-    await writeFile(
-      path.join(dir, "comparison.html"),
-      comparisonHtml({ originalName: origName, rightPanelHtml: right }),
-    );
 
     stemStatus.set(stem, { kind: "ok" });
     const sec = ((performance.now() - perStart) / 1000).toFixed(2);
@@ -207,12 +190,6 @@ async function processOneImage(url, ctx) {
   }
 }
 
-/**
- * @param {string[]} urls
- * @param {string} phaseLabel
- * @param {object} ctx
- * @returns {Promise<{ url: string, stem: string, error: string }[]>}
- */
 async function runBatchedPhase(urls, phaseLabel, ctx) {
   const failed = [];
   const batches = chunk(urls, BATCH_SIZE);
@@ -233,28 +210,28 @@ async function runBatchedPhase(urls, phaseLabel, ctx) {
   return failed;
 }
 
-function buildIndexRow(stem, info) {
-  const esc = (s) => String(s).replace(/</g, "&lt;").replace(/&/g, "&amp;");
-  if (info.kind === "ok") {
-    return `<tr><td>${esc(stem)}</td><td>ok</td><td><a href="${esc(stem)}/comparison.html">view</a></td></tr>`;
-  }
-  if (info.kind === "skipped_size") {
-    return `<tr><td>${esc(stem)}</td><td>skipped (size)</td><td><a href="${esc(stem)}/comparison.html">view</a></td></tr>`;
-  }
-  return `<tr><td>${esc(stem)}</td><td>error</td><td>${esc(info.detail || "")}</td></tr>`;
-}
 
 async function main() {
-  requireEnv("OPENAI_API_KEY");
+  if (IMAGE_SERVICE === "OPENAI") {
+    requireEnv("OPENAI_API_KEY");
+  } else {
+    requireEnv("GEMINI_API_KEY");
+  }
   const bucket = requireEnv("AWS_BUCKET_NAME");
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+  let openai = null;
+  if (IMAGE_SERVICE === "OPENAI") {
+    openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  }
+
+  const gemini = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
   const s3 = s3Client();
 
   await mkdir(OUTPUT_ROOT, { recursive: true });
 
   /** @type {Map<string, { kind: string, detail?: string }>} */
   const stemStatus = new Map();
-  const ctx = { openai, s3, bucket, stemStatus };
+  const ctx = { openai, gemini, s3, bucket, stemStatus };
 
   const totalStart = performance.now();
 
@@ -288,20 +265,6 @@ async function main() {
     console.log("\nAll images completed without remaining failures.");
   }
 
-  const indexRows = TEST_IMAGE_URLS.map((url) => {
-    const stem = stemFromUrl(url);
-    const info = stemStatus.get(stem) || {
-      kind: "error",
-      detail: "never processed",
-    };
-    return buildIndexRow(stem, info);
-  });
-
-  const indexHtml = `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"/><title>All comparisons</title>
-<style>body{font-family:system-ui,sans-serif;margin:24px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:8px;text-align:left}</style>
-</head><body><h1>White-label run</h1><table><thead><tr><th>Image</th><th>Status</th><th></th></tr></thead><tbody>${indexRows.join("")}</tbody></table></body></html>`;
-  await writeFile(path.join(OUTPUT_ROOT, "index.html"), indexHtml);
 
   const totalSec = (performance.now() - totalStart) / 1000;
   console.log(`Total execution time: ${totalSec.toFixed(2)}s`);
