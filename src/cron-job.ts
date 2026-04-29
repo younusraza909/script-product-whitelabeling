@@ -6,7 +6,11 @@ import { FlyerProduct } from "./entities/flyer-products.entity";
 import { IsNull } from "typeorm";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import OpenAI from "openai";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import {
+  GoogleGenAI,
+  createPartFromUri,
+  createUserContent,
+} from "@google/genai";
 import { logFailure, isCreditIssue } from "./utils/logger";
 import { WHITELABEL_EDIT_PROMPT } from "./prompt";
 
@@ -18,7 +22,11 @@ const S3_PREFIX = "testing-flyeralarm-whitelabel-images";
 const IMAGE_SERVICE = (process.env.IMAGE_SERVICE || "GEMINI").toUpperCase();
 const GEMINI_MODEL =
   process.env.GEMINI_IMAGE_MODEL || "gemini-3-pro-image-preview";
+const GEMINI_IMAGE_SIZE = process.env.GEMINI_IMAGE_SIZE || "1K";
+const GEMINI_ASPECT_RATIO = process.env.GEMINI_ASPECT_RATIO || "1:1";
 const EDIT_MODEL = process.env.OPENAI_IMAGE_EDIT_MODEL || "gpt-image-1";
+const GEMINI_JSON_ESCAPING_INSTRUCTION =
+  "Ensure all string values in function call arguments are properly JSON-escaped";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -36,8 +44,7 @@ const openai =
   IMAGE_SERVICE === "OPENAI"
     ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
     : null;
-const gemini = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
-
+const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
 function extFromBuffer(buf: Buffer) {
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) return "jpg";
@@ -46,11 +53,26 @@ function extFromBuffer(buf: Buffer) {
   return "bin";
 }
 
+function getMimeTypeFromUrl(url: string): string {
+  const path = url.split("?")[0];
+  const ext = path.split(".").pop()?.toLowerCase();
+  switch (ext) {
+    case "png":
+      return "image/png";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "jpg":
+    case "jpeg":
+    default:
+      return "image/jpeg";
+  }
+}
+
 async function processProduct(product: FlyerProduct) {
   try {
-    console.log(
-      `[Processing] Product ${product.id}: ${product.name}`,
-    );
+    console.log(`[Processing] Product ${product.id}: ${product.name}`);
 
     let editedBuffer: Buffer;
     let editedExt: string;
@@ -59,55 +81,60 @@ async function processProduct(product: FlyerProduct) {
       console.log("EDIT_MODEL", EDIT_MODEL);
 
       // Sending JSON directly using post to bypass form-data constraints in .images.edit
-      const editResponse = await openai.post("/images/edits", {
+      const editResponse = (await openai.post("/images/edits", {
         body: {
           model: EDIT_MODEL,
           images: [{ image_url: product.imageUrl }],
           prompt: WHITELABEL_EDIT_PROMPT,
           size: "1024x1024",
           quality: "low",
-        }
-      }) as any;
+        },
+      })) as any;
 
       const b64 = editResponse.data?.[0]?.b64_json;
       if (!b64) throw new Error("OpenAI Edit response missing data");
       editedBuffer = Buffer.from(b64, "base64");
       editedExt = extFromBuffer(editedBuffer);
     } else {
-      // Fetch image to use as inlineData because fileUri requires Google File API URI, not public URLs
-      const imageFetch = await fetch(product.imageUrl);
-      if (!imageFetch.ok) throw new Error(`Failed to fetch image: ${imageFetch.statusText}`);
-      const imageBuffer = Buffer.from(await imageFetch.arrayBuffer());
-      const base64Image = imageBuffer.toString("base64");
-
-      const model = gemini.getGenerativeModel({
+      const contents = createUserContent([
+        `${WHITELABEL_EDIT_PROMPT}\n\n${GEMINI_JSON_ESCAPING_INSTRUCTION}`,
+        createPartFromUri(product.imageUrl, getMimeTypeFromUrl(product.imageUrl)),
+      ]);
+      const result = await gemini.models.generateContent({
         model: GEMINI_MODEL,
-        generationConfig: {
-          // @ts-ignore - newer Gemini 3 fields
+        contents,
+        config: {
           responseModalities: ["TEXT", "IMAGE"],
-        }
-      });
-
-      const result = await model.generateContent([
-        {
-          inlineData: {
-            mimeType: "image/jpeg",
-            data: base64Image,
+          imageConfig: {
+            imageSize: GEMINI_IMAGE_SIZE,
+            aspectRatio: GEMINI_ASPECT_RATIO,
           },
         },
-        WHITELABEL_EDIT_PROMPT
-      ]);
-      const response = await result.response;
+      });
 
-      const part = response.candidates?.[0]?.content?.parts?.find(
-        (p) => (p as any).inlineData,
-      );
+      let foundImage = false;
+      for (const candidate of result.candidates || []) {
+        if (candidate.content) {
+          for (const part of candidate.content.parts || []) {
+            if ((part as any).inlineData?.data) {
+              const imageBase64 = part.inlineData.data;
 
-      if (part && (part as any).inlineData) {
-        editedBuffer = Buffer.from((part as any).inlineData.data, "base64");
-        editedExt = (part as any).inlineData.mimeType.split("/")[1] || "png";
-      } else {
-        console.log("Response parts:", JSON.stringify(response.candidates?.[0]?.content?.parts));
+              editedBuffer = Buffer.from(
+                (part as any).inlineData.data,
+                "base64",
+              );
+              editedExt =
+                (part as any).inlineData.mimeType.split("/")[1] || "png";
+              foundImage = true;
+              break;
+            }
+          }
+        }
+        if (foundImage) break;
+      }
+
+      if (!foundImage) {
+        console.log("Response candidates:", JSON.stringify(result.candidates));
         throw new Error("Gemini did not return image data");
       }
     }
