@@ -18,5 +18,8 @@ export const WHITELABEL_EDIT_PROMPT = [
   "- Do not invent replacement graphics, watermarks, or new logos.",
   "- Do not artistically reinterpret, stylize, upscale beyond faithful inpainting, or regenerate the whole scene.",
   "",
+  "STRICT:",
+  "- If something does not clearly appear to be Flyeralarm branding, DO NOT touch it. Only remove elements that are unquestionably vendor branding.",
+  "",
   "Goal: surgical removal of Flyeralarm branding only; everything else must remain identical.",
 ].join("\n");
